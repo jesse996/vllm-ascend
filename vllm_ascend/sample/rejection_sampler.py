@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import torch
-from vllm.triton_utils import HAS_TRITON, triton
+from vllm.triton_utils import HAS_TRITON
 from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.rejection_sampler import (
     GREEDY_TEMPERATURE,
@@ -16,9 +16,10 @@ from vllm_ascend.ops.triton.reject_sample import (
     rejection_greedy_sample_with_triton,
     rejection_random_sample_block_verify_kernel,
     rejection_random_sample_kernel,
-    sample_recovered_tokens_kernel,
 )
 from vllm_ascend.sample.sampler import apply_top_k_top_p
+
+RECOVERY_SUB_BLOCK = 4 * 1024
 
 
 def apply_sampling_constraints(
@@ -94,7 +95,13 @@ def rejection_sample(
     # [batch_size, 1]
     bonus_token_ids: torch.Tensor,
     sampling_metadata: SamplingMetadata,
+    synthetic_mode: bool = False,
+    synthetic_conditional_rates: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if synthetic_mode:
+        raise NotImplementedError("Synthetic rejection sampling is not supported by the Ascend rejection sampler.")
+    _ = synthetic_conditional_rates
+
     assert draft_token_ids.ndim == 1
     assert draft_probs is None or draft_probs.ndim == 2
     assert cu_num_draft_tokens.ndim == 1
@@ -180,18 +187,14 @@ def rejection_sample(
         device,
     )
 
-    # Sample recovered tokens for each position.
-    # [num_tokens]
-    recovered_token_ids = sample_recovered_tokens(
-        max_spec_len,
+    # Precompute exponential noise used by lazy recovery. The recovery token is
+    # selected inside the rejection path only when a request actually rejects.
+    inv_q = _generate_recovery_inv_q(
+        batch_size,
+        vocab_size,
         num_draft_tokens,
-        cu_num_draft_tokens,
-        draft_token_ids,
-        draft_probs,
-        target_probs,
         sampling_metadata,
         device,
-        use_block_verify=using_block_verify,
     )
     if not using_block_verify:
         # Rejection sampling for random sampling requests.
@@ -203,7 +206,7 @@ def rejection_sample(
                 draft_probs,
                 target_probs,
                 bonus_token_ids,
-                recovered_token_ids,
+                inv_q,
                 uniform_probs.to(torch.float32),
                 is_greedy,
                 max_spec_len,
@@ -211,6 +214,7 @@ def rejection_sample(
                 batch_size,
                 NO_DRAFT_PROBS=draft_probs is None,
                 BLOCK_SIZE=block_size,
+                SUB_BLOCK=RECOVERY_SUB_BLOCK,
             )
         else:
             rejection_random_sample_pytorch(
@@ -220,7 +224,7 @@ def rejection_sample(
                 draft_probs,
                 target_probs,
                 bonus_token_ids,
-                recovered_token_ids,
+                inv_q,
                 uniform_probs,
                 is_greedy,
                 max_spec_len,
@@ -238,7 +242,7 @@ def rejection_sample(
                 draft_probs,
                 target_probs,
                 bonus_token_ids,
-                recovered_token_ids,
+                inv_q,
                 uniform_probs.to(torch.float32),
                 is_greedy,
                 max_spec_len,
@@ -246,7 +250,7 @@ def rejection_sample(
                 batch_size,
                 NO_DRAFT_PROBS=draft_probs is None,
                 BLOCK_SIZE=block_size,
-                SUB_BLOCK=4 * 1024,
+                SUB_BLOCK=RECOVERY_SUB_BLOCK,
             )
         else:
             rejection_random_sample_block_verify_pytorch(
@@ -256,7 +260,7 @@ def rejection_sample(
                 draft_probs,
                 target_probs,
                 bonus_token_ids,
-                recovered_token_ids,
+                inv_q,
                 uniform_probs,
                 is_greedy,
                 max_spec_len,
@@ -309,20 +313,13 @@ def expand_batch_to_tokens(
     return expanded_x
 
 
-def sample_recovered_tokens(
-    max_spec_len: int,
+def _generate_recovery_inv_q(
+    batch_size: int,
+    vocab_size: int,
     num_draft_tokens: list[int],
-    cu_num_draft_tokens: torch.Tensor,
-    draft_token_ids: torch.Tensor,
-    draft_probs: torch.Tensor | None,
-    target_probs: torch.Tensor,
     sampling_metadata: SamplingMetadata,
     device: torch.device,
-    use_block_verify: bool = False,
 ) -> torch.Tensor:
-    batch_size = len(num_draft_tokens)
-    vocab_size = target_probs.shape[-1]
-
     q = torch.empty(
         (batch_size, vocab_size),
         dtype=torch.float32,
@@ -330,54 +327,18 @@ def sample_recovered_tokens(
     )
     q.exponential_()
 
-    num_draft_tensor = torch.tensor(num_draft_tokens, pin_memory=True).to(device, non_blocking=True)
-    has_draft_mask = num_draft_tensor > 0
-
     for i, generator in sampling_metadata.generators.items():
-        temp_q = torch.empty_like(q[i])
-        temp_q.exponential_(generator=generator)
-        q[i] = torch.where(has_draft_mask[i], temp_q, q[i])
+        if num_draft_tokens[i] > 0:
+            q[i].exponential_(generator=generator)
 
-    recovered_token_ids = torch.empty_like(draft_token_ids)
-    if HAS_TRITON:
-        sample_recovered_tokens_kernel[(batch_size, max_spec_len)](
-            recovered_token_ids,
-            cu_num_draft_tokens,
-            draft_token_ids,
-            draft_probs,
-            target_probs,
-            q,
-            vocab_size,
-            triton.next_power_of_2(vocab_size),
-            NO_DRAFT_PROBS=draft_probs is None,
-            BLOCK_VERIFY=use_block_verify,
-            SUB_BLOCK=4 * 1024,
-            # TODO: enable multibuffer when accuracy problem is solved.
-            multibuffer=False,
-        )
-    elif use_block_verify:
-        sample_recovered_tokens_blockwise_pytorch(
-            recovered_token_ids,
-            cu_num_draft_tokens,
-            draft_token_ids,
-            draft_probs,
-            target_probs,
-            q,
-            vocab_size,
-            IS_NGRAM=draft_probs is None,
-        )
-    else:
-        sample_recovered_tokens_pytorch(
-            recovered_token_ids,
-            cu_num_draft_tokens,
-            draft_token_ids,
-            draft_probs,
-            target_probs,
-            q,
-            vocab_size,
-            IS_NGRAM=draft_probs is None,
-        )
-    return recovered_token_ids
+    return q.reciprocal()
+
+
+def sample_recovered_tokens(*args, **kwargs):
+    raise RuntimeError(
+        "sample_recovered_tokens removed: recovery is now computed lazily "
+        "inside rejection sampling."
+    )
 
 
 def rejection_greedy_sample_spec_len_1_pytorch(
@@ -449,6 +410,40 @@ def rejection_greedy_sample_pytorch(
         output_token_ids[bonus_rows, bonus_cols] = bonus_token_ids[bonus_rows]
 
 
+def _sample_recovered_tokens_at_positions(
+    token_indices: torch.Tensor,
+    req_indices: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    draft_probs: torch.Tensor | None,
+    target_probs: torch.Tensor,
+    inv_q: torch.Tensor,
+    prefix_probs: torch.Tensor | None = None,
+    IS_NGRAM: bool = False,
+) -> torch.Tensor:
+    if token_indices.numel() == 0:
+        return torch.empty(0, dtype=draft_token_ids.dtype, device=draft_token_ids.device)
+
+    token_indices = token_indices.to(torch.long)
+    req_indices = req_indices.to(torch.long)
+    draft_tokens = draft_token_ids[token_indices].to(torch.long)
+
+    if IS_NGRAM:
+        prob = target_probs[token_indices].clone()
+        if prefix_probs is not None:
+            prob.mul_(prefix_probs.unsqueeze(-1))
+        row_indices = torch.arange(token_indices.shape[0], device=target_probs.device)
+        prob[row_indices, draft_tokens] = 0.0
+    else:
+        assert draft_probs is not None
+        target_prob = target_probs[token_indices]
+        if prefix_probs is not None:
+            target_prob = target_prob * prefix_probs.unsqueeze(-1)
+        prob = torch.clamp(target_prob - draft_probs[token_indices], min=0.0)
+
+    scores = prob * inv_q[req_indices]
+    return torch.argmax(scores, dim=1).to(draft_token_ids.dtype)
+
+
 def rejection_random_sample_pytorch(
     output_token_ids,  # [batch_size, max_spec_len + 1]
     cu_num_draft_tokens,  # [batch_size]
@@ -456,7 +451,7 @@ def rejection_random_sample_pytorch(
     draft_probs,  # [num_tokens, vocab_size] or None
     target_probs,  # [num_tokens, vocab_size]
     bonus_token_ids,  # [batch_size]
-    recovered_token_ids,  # [num_tokens]
+    inv_q,  # [batch_size, vocab_size]
     uniform_probs,  # [num_tokens]
     is_greedy,  # [batch_size]
     max_spec_len,
@@ -520,7 +515,6 @@ def rejection_random_sample_pytorch(
     target_token_probs = flat_target_probs.view(batch_size, max_draft_len)
 
     uniform_token_probs = uniform_probs[global_token_indices]
-    recovered_tokens = recovered_token_ids[global_token_indices]
 
     zero_threshold_cpu = torch.tensor([0.0], pin_memory=True, dtype=torch.float32)
     zero_threshold = zero_threshold_cpu.to(device, non_blocking=True)
@@ -545,6 +539,20 @@ def rejection_random_sample_pytorch(
     update_mask = non_greedy_mask[:, None] & valid_mask & (~should_skip)
 
     first_reject_mask = (pos_indices == first_reject_pos) & valid_mask & non_greedy_mask[:, None]
+    recovered_tokens = torch.zeros_like(draft_tokens)
+    reject_rows = torch.where((first_reject_pos.squeeze(1) < num_draft_per_batch) & non_greedy_mask)[0]
+    if reject_rows.numel() > 0:
+        reject_pos = first_reject_pos.squeeze(1)[reject_rows].to(torch.long)
+        reject_token_indices = cu_start[reject_rows].to(torch.long) + reject_pos
+        recovered_tokens[reject_rows, reject_pos] = _sample_recovered_tokens_at_positions(
+            reject_token_indices,
+            reject_rows,
+            draft_token_ids,
+            draft_probs,
+            target_probs,
+            inv_q,
+            IS_NGRAM=IS_NGRAM,
+        )
     final_update_mask = update_mask | first_reject_mask
     final_tokens = torch.where(
         first_reject_mask,
@@ -717,7 +725,7 @@ def rejection_random_sample_block_verify_pytorch(
     draft_probs,  # [num_tokens, vocab_size] or None
     target_probs,  # [num_tokens, vocab_size]
     bonus_token_ids,  # [batch_size, 1]
-    recovered_token_ids,  # [num_tokens]
+    inv_q,  # [batch_size, vocab_size]
     uniform_probs,  # [num_tokens]
     is_greedy,  # [batch_size]
     max_spec_len,
@@ -754,7 +762,6 @@ def rejection_random_sample_block_verify_pytorch(
 
     target_token_probs = target_probs[flat_indices, flat_draft_tokens].view(batch_size, max_spec_len)
     uniform_token_probs = uniform_probs[global_token_indices]
-    recovered_tokens = recovered_token_ids[global_token_indices]
 
     ratio = torch.where(
         draft_token_probs > 0,
@@ -814,6 +821,23 @@ def rejection_random_sample_block_verify_pytorch(
 
     accept_mask = (i_indices <= last_accept_i[:, None]) & valid_mask & non_greedy_mask
     output_token_ids[:, :max_spec_len] = torch.where(accept_mask, draft_tokens, output_token_ids[:, :max_spec_len])
+
+    recovered_tokens = torch.zeros_like(draft_tokens)
+    reject_rows = torch.where((last_accept_i < gamma) & (~is_greedy))[0]
+    if reject_rows.numel() > 0:
+        reject_pos = last_accept_i[reject_rows].to(torch.long)
+        reject_token_indices = cu_start[reject_rows].to(torch.long) + reject_pos
+        prefix_probs = p_prefix[reject_rows, reject_pos]
+        recovered_tokens[reject_rows, reject_pos] = _sample_recovered_tokens_at_positions(
+            reject_token_indices,
+            reject_rows,
+            draft_token_ids,
+            draft_probs,
+            target_probs,
+            inv_q,
+            prefix_probs=prefix_probs,
+            IS_NGRAM=IS_NGRAM,
+        )
 
     reject_mask = (i_indices == last_accept_i[:, None] + 1) & valid_mask & non_greedy_mask
     output_token_ids[:, :max_spec_len] = torch.where(reject_mask, recovered_tokens, output_token_ids[:, :max_spec_len])

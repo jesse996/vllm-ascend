@@ -147,7 +147,7 @@ def rejection_random_sample_kernel(
     draft_probs_ptr,  # [num_tokens, vocab_size] or None
     target_probs_ptr,  # [num_tokens, vocab_size]
     bonus_token_ids_ptr,  # [batch_size]
-    recovered_token_ids_ptr,  # [num_tokens]
+    inv_q_ptr,  # [batch_size, vocab_size]
     uniform_probs_ptr,  # [num_tokens]
     is_greedy_ptr,  # [batch_size]
     max_spec_len,
@@ -155,15 +155,19 @@ def rejection_random_sample_kernel(
     vec_len,
     NO_DRAFT_PROBS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    SUB_BLOCK: tl.constexpr,
 ):
     block_idx = tl.program_id(0)
     offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < vec_len
     is_greedy = tl.load(is_greedy_ptr + offsets, mask, other=1)
     not_greedy_mask = is_greedy == 0
-    start_idxs = tl.where(offsets == 0, 0, tl.load(cu_num_draft_tokens_ptr + offsets - 1, not_greedy_mask))
+    prev_mask = not_greedy_mask & (offsets > 0)
+    prev_end_idxs = tl.load(cu_num_draft_tokens_ptr + offsets - 1, prev_mask, other=0)
+    start_idxs = tl.where(offsets == 0, 0, prev_end_idxs)
     end_idxs = tl.load(cu_num_draft_tokens_ptr + offsets, not_greedy_mask)
     n_num_draft_tokens = end_idxs - start_idxs
+    loop = (vocab_size + SUB_BLOCK - 1) // SUB_BLOCK
     for req_i in range(BLOCK_SIZE):
         not_greedy = get_element(not_greedy_mask, (req_i,))
         if not_greedy:
@@ -188,7 +192,42 @@ def rejection_random_sample_kernel(
                     else:
                         # Reject. Use recovered token.
                         rejected = True
-                        token_id = tl.load(recovered_token_ids_ptr + start_idx + pos)
+                        global_recovered_id = -1
+                        global_max_p = -1.0
+                        for loop_i in range(loop):
+                            vocab_start = loop_i * SUB_BLOCK
+                            vocab_offset = vocab_start + tl.arange(0, SUB_BLOCK)
+                            vocab_mask = vocab_offset < vocab_size
+                            if NO_DRAFT_PROBS:
+                                prob = tl.load(
+                                    target_probs_ptr + (start_idx + pos) * vocab_size + vocab_offset,
+                                    mask=vocab_mask & (vocab_offset != draft_token_id),
+                                    other=0.0,
+                                )
+                            else:
+                                draft_prob_v = tl.load(
+                                    draft_probs_ptr + (start_idx + pos) * vocab_size + vocab_offset,
+                                    mask=vocab_mask,
+                                    other=0.0,
+                                )
+                                target_prob_v = tl.load(
+                                    target_probs_ptr + (start_idx + pos) * vocab_size + vocab_offset,
+                                    mask=vocab_mask,
+                                    other=0.0,
+                                )
+                                prob = tl.maximum(target_prob_v - draft_prob_v, 0.0)
+                            inv_q = tl.load(
+                                inv_q_ptr + req_idx * vocab_size + vocab_offset,
+                                mask=vocab_mask,
+                                other=0.0,
+                            )
+                            score = prob * inv_q
+                            recovered_id = tl.argmax(score, axis=-1)
+                            max_p = get_element(score, (recovered_id,))
+                            if max_p > global_max_p:
+                                global_max_p = max_p
+                                global_recovered_id = vocab_start + recovered_id
+                        token_id = global_recovered_id
                     tl.store(output_token_ids_ptr + req_idx * (max_spec_len + 1) + pos, token_id)
             if not rejected:
                 # If all tokens are accepted, append the bonus token.
@@ -227,82 +266,6 @@ def expand_kernel(
         src_val1 = get_element(src_val, (i,))
         offset1 = tl.arange(0, MAX_NUM_TOKENS)
         tl.store(output_ptr + start_idx1 + offset1, src_val1, mask=offset1 < num_tokens1)
-
-
-@triton.jit
-def sample_recovered_tokens_kernel(
-    output_token_ids_ptr,  # [num_tokens]
-    cu_num_draft_tokens_ptr,  # [batch_size]
-    draft_token_ids_ptr,  # [num_tokens]
-    draft_probs_ptr,  # [num_tokens, vocab_size] or None
-    target_probs_ptr,  # [num_tokens, vocab_size]
-    q_ptr,  # [batch_size, vocab_size]
-    vocab_size,
-    PADDED_VOCAB_SIZE: tl.constexpr,
-    NO_DRAFT_PROBS: tl.constexpr,
-    BLOCK_VERIFY: tl.constexpr,
-    SUB_BLOCK: tl.constexpr,
-):
-    req_idx = tl.program_id(0)
-    start_idx = 0 if req_idx == 0 else tl.load(cu_num_draft_tokens_ptr + req_idx - 1)
-    end_idx = tl.load(cu_num_draft_tokens_ptr + req_idx)
-    num_draft_tokens = end_idx - start_idx
-
-    # Early exit for out-of-range positions.
-    pos = tl.program_id(1)
-    if pos >= num_draft_tokens:
-        return
-
-    loop = (vocab_size + SUB_BLOCK - 1) // SUB_BLOCK
-    global_recovered_id = -1
-    global_max_p = -1.0
-    prefix_prob = 1.0
-    if BLOCK_VERIFY:
-        for prev_pos in range(pos):
-            prev_token_idx = start_idx + prev_pos
-            prev_draft_token_id = tl.load(draft_token_ids_ptr + prev_token_idx)
-            prev_target_prob = tl.load(target_probs_ptr + prev_token_idx * vocab_size + prev_draft_token_id)
-            if NO_DRAFT_PROBS:
-                prev_draft_prob = 1.0
-            else:
-                prev_draft_prob = tl.load(draft_probs_ptr + prev_token_idx * vocab_size + prev_draft_token_id)
-            if prev_draft_prob > 0:
-                prefix_prob = min(prefix_prob * prev_target_prob / prev_draft_prob, 1.0)
-            else:
-                prefix_prob = 0.0
-
-    draft_token_id = tl.load(draft_token_ids_ptr + start_idx + pos)
-    for loop_i in range(loop):
-        vocab_start = loop_i * SUB_BLOCK
-        vocab_offset = vocab_start + tl.arange(0, SUB_BLOCK)
-        target_prob = tl.load(
-            target_probs_ptr + (start_idx + pos) * vocab_size + vocab_offset,
-            mask=vocab_offset < vocab_size,
-            other=0,
-        )
-        if NO_DRAFT_PROBS:
-            prob = prefix_prob * target_prob if BLOCK_VERIFY else target_prob
-            prob = tl.where(vocab_offset == draft_token_id, 0.0, prob)
-        else:
-            draft_prob = tl.load(
-                draft_probs_ptr + (start_idx + pos) * vocab_size + vocab_offset,
-                mask=vocab_offset < vocab_size,
-                other=0,
-            )
-            if BLOCK_VERIFY:
-                prob = tl.maximum(prefix_prob * target_prob - draft_prob, 0.0)
-            else:
-                prob = tl.maximum(target_prob - draft_prob, 0.0)
-
-        q = tl.load(q_ptr + req_idx * vocab_size + vocab_offset, mask=vocab_offset < vocab_size, other=float("-inf"))
-        new_p = prob / q
-        recovered_id = tl.argmax(new_p, axis=-1)
-        max_p = get_element(new_p, (recovered_id,))
-        if max_p > global_max_p:
-            global_max_p = max_p
-            global_recovered_id = vocab_start + recovered_id
-
-    tl.store(output_token_ids_ptr + start_idx + pos, global_recovered_id)
 
 
 def rejection_greedy_sample_with_triton(
@@ -366,7 +329,7 @@ def rejection_random_sample_block_verify_kernel(
     draft_probs_ptr,  # [num_tokens, vocab_size] or None
     target_probs_ptr,  # [num_tokens, vocab_size]
     bonus_token_ids_ptr,  # [batch_size]
-    recovered_token_ids_ptr,  # [num_tokens]
+    inv_q_ptr,  # [batch_size, vocab_size]
     uniform_probs_ptr,  # [num_tokens]
     is_greedy_ptr,  # [batch_size]
     max_spec_len,
@@ -458,7 +421,54 @@ def rejection_random_sample_block_verify_kernel(
                 bonus_token_id = tl.load(bonus_token_ids_ptr + req_idx)
                 tl.store(output_token_ids_ptr + req_idx * (max_spec_len + 1) + num_draft_tokens, bonus_token_id)
             else:
-                recovered_token_id = tl.load(recovered_token_ids_ptr + start_idx + accepted_len)
+                recovery_prefix_prob = 1.0
+                for prev_pos in range(accepted_len):
+                    prev_token_idx = start_idx + prev_pos
+                    prev_draft_token_id = tl.load(draft_token_ids_ptr + prev_token_idx)
+                    prev_target_prob = tl.load(target_probs_ptr + prev_token_idx * vocab_size + prev_draft_token_id)
+                    if NO_DRAFT_PROBS:
+                        prev_draft_prob = 1.0
+                    else:
+                        prev_draft_prob = tl.load(draft_probs_ptr + prev_token_idx * vocab_size + prev_draft_token_id)
+                    if prev_draft_prob > 0:
+                        recovery_prefix_prob = min(recovery_prefix_prob * prev_target_prob / prev_draft_prob, 1.0)
+                    else:
+                        recovery_prefix_prob = 0.0
+
+                recovery_token_idx = start_idx + accepted_len
+                recovery_draft_token_id = tl.load(draft_token_ids_ptr + recovery_token_idx)
+                recovered_token_id = -1
+                global_max_p = -1.0
+                for loop_i in range(loop):
+                    vocab_start = loop_i * SUB_BLOCK
+                    vocab_offset = vocab_start + tl.arange(0, SUB_BLOCK)
+                    vocab_mask = vocab_offset < vocab_size
+                    target_prob = tl.load(
+                        target_probs_ptr + recovery_token_idx * vocab_size + vocab_offset,
+                        mask=vocab_mask,
+                        other=0.0,
+                    )
+                    if NO_DRAFT_PROBS:
+                        prob = recovery_prefix_prob * target_prob
+                        prob = tl.where(vocab_offset == recovery_draft_token_id, 0.0, prob)
+                    else:
+                        draft_prob = tl.load(
+                            draft_probs_ptr + recovery_token_idx * vocab_size + vocab_offset,
+                            mask=vocab_mask,
+                            other=0.0,
+                        )
+                        prob = tl.maximum(recovery_prefix_prob * target_prob - draft_prob, 0.0)
+                    inv_q = tl.load(
+                        inv_q_ptr + req_idx * vocab_size + vocab_offset,
+                        mask=vocab_mask,
+                        other=0.0,
+                    )
+                    score = prob * inv_q
+                    local_recovered_id = tl.argmax(score, axis=-1)
+                    max_p = get_element(score, (local_recovered_id,))
+                    if max_p > global_max_p:
+                        global_max_p = max_p
+                        recovered_token_id = vocab_start + local_recovered_id
                 tl.store(
                     output_token_ids_ptr + req_idx * (max_spec_len + 1) + accepted_len,
                     recovered_token_id,

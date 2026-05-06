@@ -87,7 +87,7 @@ class TestAscendRejectionSampler(TestBase):
         max_spec_len = 3
         output_token_ids = torch.full((batch_size, max_spec_len + 1), PLACEHOLDER_TOKEN_ID)
 
-        cu_num_draft_tokens = torch.tensor([2, 1])
+        cu_num_draft_tokens = torch.tensor([2, 3])
         draft_token_ids = torch.tensor([1, 0, 2])
         draft_probs = torch.tensor(
             [
@@ -104,10 +104,10 @@ class TestAscendRejectionSampler(TestBase):
             ]
         )
         bonus_token_ids = torch.tensor([[100], [200]])
-        recovered_token_ids = torch.tensor([1, 2, 3])
         uniform_probs = torch.tensor([0.7, 0.6, 0.5])
         is_greedy = torch.tensor([False, False])
         vocab_size = 4
+        inv_q = torch.ones((batch_size, vocab_size))
 
         rejection_random_sample_pytorch(
             output_token_ids,
@@ -116,7 +116,7 @@ class TestAscendRejectionSampler(TestBase):
             draft_probs,
             target_probs,
             bonus_token_ids,
-            recovered_token_ids,
+            inv_q,
             uniform_probs,
             is_greedy,
             max_spec_len,
@@ -127,6 +127,43 @@ class TestAscendRejectionSampler(TestBase):
         assert output_token_ids[0, 0].item() == 1
         assert output_token_ids[0, 1].item() == 0
         assert output_token_ids[0, 2].item() == 100
+
+    @patch("torch.arange", new=mock_pin_memory(torch.arange))
+    @patch("torch.ones", new=mock_pin_memory(torch.ones))
+    @patch("torch.full", new=mock_pin_memory(torch.full))
+    @patch("torch.tensor", new=mock_pin_memory(torch.tensor))
+    def test_rejection_random_sample_pytorch_lazy_recovery(self):
+        """Test random rejection sampling computes recovered token at the first rejection."""
+        batch_size = 1
+        max_spec_len = 1
+        vocab_size = 3
+        output_token_ids = torch.full((batch_size, max_spec_len + 1), PLACEHOLDER_TOKEN_ID)
+        cu_num_draft_tokens = torch.tensor([1])
+        draft_token_ids = torch.tensor([0])
+        draft_probs = torch.tensor([[0.8, 0.1, 0.1]])
+        target_probs = torch.tensor([[0.1, 0.5, 0.4]])
+        bonus_token_ids = torch.tensor([[100]])
+        uniform_probs = torch.tensor([0.9])
+        is_greedy = torch.tensor([False])
+        inv_q = torch.tensor([[1.0, 10.0, 1.0]])
+
+        rejection_random_sample_pytorch(
+            output_token_ids,
+            cu_num_draft_tokens,
+            draft_token_ids,
+            draft_probs,
+            target_probs,
+            bonus_token_ids,
+            inv_q,
+            uniform_probs,
+            is_greedy,
+            max_spec_len,
+            vocab_size,
+            IS_NGRAM=False,
+        )
+
+        assert output_token_ids[0, 0].item() == 1
+        assert output_token_ids[0, 1].item() == PLACEHOLDER_TOKEN_ID
 
     @patch("torch.arange", new=mock_pin_memory(torch.arange))
     @patch("torch.ones", new=mock_pin_memory(torch.ones))
@@ -235,7 +272,7 @@ class TestAscendRejectionSampler(TestBase):
         max_spec_len = 3
         output_token_ids = torch.full((batch_size, max_spec_len + 1), PLACEHOLDER_TOKEN_ID)
 
-        cu_num_draft_tokens = torch.tensor([2, 1])
+        cu_num_draft_tokens = torch.tensor([2, 3])
         draft_token_ids = torch.tensor([1, 0, 2])
         draft_probs = torch.tensor(
             [
@@ -252,10 +289,10 @@ class TestAscendRejectionSampler(TestBase):
             ]
         )
         bonus_token_ids = torch.tensor([[100], [200]])
-        recovered_token_ids = torch.tensor([1, 2, 3])
         uniform_probs = torch.tensor([0.7, 0.6, 0.5])
         is_greedy = torch.tensor([False, False])
         vocab_size = 4
+        inv_q = torch.ones((batch_size, vocab_size))
 
         rejection_random_sample_block_verify_pytorch(
             output_token_ids,
@@ -264,7 +301,7 @@ class TestAscendRejectionSampler(TestBase):
             draft_probs,
             target_probs,
             bonus_token_ids,
-            recovered_token_ids,
+            inv_q,
             uniform_probs,
             is_greedy,
             max_spec_len,
@@ -275,6 +312,43 @@ class TestAscendRejectionSampler(TestBase):
         assert output_token_ids[0, 0].item() == 1
         assert output_token_ids[0, 1].item() == 0
         assert output_token_ids[0, 2].item() == 100
+
+    @patch("torch.arange", new=mock_pin_memory(torch.arange))
+    @patch("torch.ones", new=mock_pin_memory(torch.ones))
+    @patch("torch.full", new=mock_pin_memory(torch.full))
+    @patch("torch.tensor", new=mock_pin_memory(torch.tensor))
+    def test_rejection_random_sample_block_verify_pytorch_lazy_recovery(self):
+        """Test block verify computes recovered token lazily at the rejection point."""
+        batch_size = 1
+        max_spec_len = 1
+        vocab_size = 3
+        output_token_ids = torch.full((batch_size, max_spec_len + 1), PLACEHOLDER_TOKEN_ID)
+        cu_num_draft_tokens = torch.tensor([1])
+        draft_token_ids = torch.tensor([0])
+        draft_probs = torch.tensor([[0.8, 0.1, 0.1]])
+        target_probs = torch.tensor([[0.1, 0.5, 0.4]])
+        bonus_token_ids = torch.tensor([[100]])
+        uniform_probs = torch.tensor([0.9])
+        is_greedy = torch.tensor([False])
+        inv_q = torch.tensor([[1.0, 10.0, 1.0]])
+
+        rejection_random_sample_block_verify_pytorch(
+            output_token_ids,
+            cu_num_draft_tokens,
+            draft_token_ids,
+            draft_probs,
+            target_probs,
+            bonus_token_ids,
+            inv_q,
+            uniform_probs,
+            is_greedy,
+            max_spec_len,
+            vocab_size,
+            IS_NGRAM=False,
+        )
+
+        assert output_token_ids[0, 0].item() == 1
+        assert output_token_ids[0, 1].item() == PLACEHOLDER_TOKEN_ID
 
     @patch("torch.arange", new=mock_pin_memory(torch.arange))
     @patch("torch.ones", new=mock_pin_memory(torch.ones))

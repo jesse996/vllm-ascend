@@ -65,6 +65,10 @@ def test_rejection_random_sample(max_spec_len, vocab_size, batch_size):
     recovered_ids = torch.zeros_like(draft_token_ids,
                                      dtype=torch.int64,
                                      device=device)
+    inv_q = torch.zeros((batch_size, vocab_size),
+                        dtype=torch.float32,
+                        device=device)
+    inv_q[:, 0] = 1.0
     grid, block_size = cal_grid_and_block_size(batch_size)
     original_rejection_random_sample_kernel[(batch_size, )](
         original_output_token_ids,
@@ -86,7 +90,7 @@ def test_rejection_random_sample(max_spec_len, vocab_size, batch_size):
                                              draft_probs,
                                              target_probs,
                                              bonus_token_ids,
-                                             recovered_ids,
+                                             inv_q,
                                              uniform_probs,
                                              is_greedy_ptr,
                                              max_spec_len,
@@ -94,7 +98,8 @@ def test_rejection_random_sample(max_spec_len, vocab_size, batch_size):
                                              batch_size,
                                              NO_DRAFT_PROBS=draft_probs
                                              is None,
-                                             BLOCK_SIZE=block_size)
+                                             BLOCK_SIZE=block_size,
+                                             SUB_BLOCK=4 * 1024)
     torch.npu.synchronize()
     assert torch.equal(original_output_token_ids, output_token_ids)
     gc.collect()
@@ -156,10 +161,7 @@ BONUS_TOKEN_IDS = torch.full((BATCH_SIZE, ),
                              MAX_SPEC_LEN + 1,
                              dtype=torch.int64,
                              device=DEVICE)
-RECOVERED_TOKEN_IDS = torch.full((NUM_TOKENS, ),
-                                 MAX_SPEC_LEN,
-                                 dtype=torch.int64,
-                                 device=DEVICE)
+INV_Q = torch.ones((BATCH_SIZE, VOCAB_SIZE), dtype=torch.float32, device=DEVICE)
 IS_GREEDY = torch.zeros(BATCH_SIZE, dtype=torch.bool, device=DEVICE)
 IS_GREEDY[4] = True
 
@@ -169,7 +171,7 @@ IS_GREEDY[4] = True
 @pytest.mark.parametrize("draft_probs", [DRAFT_PROBS])
 @pytest.mark.parametrize("target_probs", [TARGET_PROBS])
 @pytest.mark.parametrize("bonus_token_ids", [BONUS_TOKEN_IDS])
-@pytest.mark.parametrize("recovered_token_ids", [RECOVERED_TOKEN_IDS])
+@pytest.mark.parametrize("inv_q", [INV_Q])
 @pytest.mark.parametrize("uniform_probs", [UNIFORM_PROBS])
 @pytest.mark.parametrize("is_greedy", [IS_GREEDY])
 @pytest.mark.parametrize("batch_size", [BATCH_SIZE])
@@ -182,7 +184,7 @@ def test_rejection_sampler_block_verify_triton_kernel(
         draft_probs,  # [num_tokens, vocab_size] or None
         target_probs,  # [num_tokens, vocab_size]
         bonus_token_ids,  # [batch_size]
-        recovered_token_ids,  # [num_tokens]
+        inv_q,  # [batch_size, vocab_size]
         uniform_probs,  # [num_tokens]
         is_greedy,  # [batch_size]
         batch_size,  # int
@@ -206,7 +208,7 @@ def test_rejection_sampler_block_verify_triton_kernel(
         draft_probs=draft_probs,
         target_probs=target_probs,
         bonus_token_ids=bonus_token_ids,
-        recovered_token_ids=recovered_token_ids,
+        inv_q=inv_q,
         uniform_probs=uniform_probs,
         is_greedy=is_greedy,
         max_spec_len=max_spec_len,
@@ -220,14 +222,15 @@ def test_rejection_sampler_block_verify_triton_kernel(
         draft_probs_ptr=draft_probs,
         target_probs_ptr=target_probs,
         bonus_token_ids_ptr=bonus_token_ids,
-        recovered_token_ids_ptr=recovered_token_ids,
+        inv_q_ptr=inv_q,
         uniform_probs_ptr=uniform_probs,
         is_greedy_ptr=is_greedy,
         max_spec_len=max_spec_len,
         vocab_size=vocab_size,
         vec_len=batch_size,
         NO_DRAFT_PROBS=draft_probs is None,
-        BLOCK_SIZE=block_size)
+        BLOCK_SIZE=block_size,
+        SUB_BLOCK=4 * 1024)
     torch.npu.synchronize()
     assert torch.equal(output_token_ids_ref, output_token_ids_triton)
     gc.collect()
